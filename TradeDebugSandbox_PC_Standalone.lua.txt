@@ -1,0 +1,639 @@
+-- TRADE DEBUG SANDBOX — Standalone Runtime Script
+-- Полностью автономный, без зависимости от script.Parent / script.Item.
+-- Можно вставить и выполнить целиком через консоль тестирования (Command Bar).
+-- Все ссылки на GUI ищутся динамически от game.Players.LocalPlayer.PlayerGui.
+
+--============================================================
+-- 0. УТИЛИТЫ БЕЗОПАСНОГО ПОИСКА
+--============================================================
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- Безопасно проходит по цепочке имён от root, используя WaitForChild с таймаутом.
+-- Если на каком-то шаге объект не найден — пишет предупреждение и возвращает nil,
+-- вместо того чтобы падать с "attempt to index nil".
+local function GetPath(root, path, timeout)
+	local obj = root
+	for _, name in ipairs(path) do
+		if not obj then return nil end
+		local ok, nextObj = pcall(function()
+			return obj:WaitForChild(name, timeout or 5)
+		end)
+		if not ok or not nextObj then
+			warn("[TradeDebugSandbox] Не найден объект по пути: " .. name)
+			return nil
+		end
+		obj = nextObj
+	end
+	return obj
+end
+
+--============================================================
+-- 1. БАЗЫ ДАННЫХ (реальные модули, если найдутся, иначе — заглушки)
+--============================================================
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local function TryRequire(instanceRef)
+	if not instanceRef then return nil end
+	local ok, result = pcall(require, instanceRef)
+	if ok then return result end
+	return nil
+end
+
+local ItemData = TryRequire(ReplicatedStorage:FindFirstChild("ItemData")) or {
+	["DefaultKnife"] = { ItemName = "Default Knife", Rarity = "Common", Image = "rbxassetid://0" },
+	["DefaultGun"]   = { ItemName = "Default Gun",   Rarity = "Common", Image = "rbxassetid://0" },
+	["ChromaKnife"]  = { ItemName = "Chroma Knife",  Rarity = "Legendary", Image = "rbxassetid://0", Chroma = true },
+	["GodlyKnife"]   = { ItemName = "Godly Knife",   Rarity = "Godly", Image = "rbxassetid://0" },
+	["AncientGun"]   = { ItemName = "Ancient Gun",   Rarity = "Ancient", Image = "rbxassetid://0" },
+}
+
+local PetData = TryRequire(ReplicatedStorage:FindFirstChild("PetData")) or {
+	["Dog"]     = { Name = "Dog",     Rarity = "Uncommon",  Image = "rbxassetid://0" },
+	["Dragon"]  = { Name = "Dragon",  Rarity = "Legendary", Image = "rbxassetid://0" },
+	["Phoenix"] = { Name = "Phoenix", Rarity = "Godly",     Image = "rbxassetid://0", Chroma = true },
+}
+
+local Rarity = TryRequire(ReplicatedStorage:FindFirstChild("Rarity")) or {
+	Classic = Color3.fromRGB(200,200,200), Common = Color3.fromRGB(190,190,190),
+	Uncommon = Color3.fromRGB(120,200,120), Rare = Color3.fromRGB(80,140,255),
+	Legendary = Color3.fromRGB(255,180,60), Godly = Color3.fromRGB(255,80,80),
+	Ancient = Color3.fromRGB(180,60,255), Unique = Color3.fromRGB(255,255,255),
+}
+
+local Database = { Weapons = ItemData; Pets = PetData; }
+
+local AssetURL = "http://www.roblox.com/Thumbs/Asset.ashx?format=png&width=250&height=250&assetId="
+local function GetImage(Image)
+	_G.Cache = _G.Cache or {}
+	if _G.Cache[Image] ~= nil then return _G.Cache[Image] end
+	local NewImage = (tonumber(Image) and AssetURL .. Image) or Image
+	NewImage = NewImage .. "&bust=" .. math.random(1, 10000)
+	_G.Cache[Image] = NewImage
+	return NewImage
+end
+
+--============================================================
+-- 2. ЛОКАЛЬНЫЙ ИНВЕНТАРЬ И СТЕЙТ СЕССИИ
+--============================================================
+
+_G.PlayerData = _G.PlayerData or {
+	Weapons = { Owned = { DefaultKnife = 1, DefaultGun = 1, ChromaKnife = 1, GodlyKnife = 1, AncientGun = 1 } };
+	Pets    = { Owned = { Dog = 1, Dragon = 1, Phoenix = 1 } };
+}
+
+local DebugTradeTable = {
+	Player1 = { Player = LocalPlayer; Offer = {}; Accepted = false; };
+	Player2 = { Player = nil; Name = "TestPlayer"; Offer = {}; Accepted = false; };
+}
+local DebugMode = "Player1"
+
+local RarityValue = {
+	Classic = 1, Common = 2, Uncommon = 3, Rare = 4, Legendary = 5,
+	Godly = 6, GodIy = 6, Victim = 7, Giveaways = 8, Ancient = 6.5,
+	Clown = 10, Unique = 11, Christmas = 1.6, Halloween = 1.5,
+}
+
+--============================================================
+-- 3. ПОИСК GUI (полностью от PlayerGui, без script.Parent)
+--============================================================
+
+local MainGUI = PlayerGui:FindFirstChild("Game") or GetPath(PlayerGui, {"Game"})
+local TradeGUI = PlayerGui:FindFirstChild("Trade") or GetPath(PlayerGui, {"Trade"})
+
+if not TradeGUI then
+	warn("[TradeDebugSandbox] Не найден ScreenGui 'Trade' в PlayerGui. Дальнейшая инициализация невозможна.")
+	return
+end
+
+local RequestFrame = MainGUI and GetPath(MainGUI, {"Leaderboard", "Container", "TradeRequest"})
+local TradeContainer = GetPath(TradeGUI, {"Container", "Trade"})
+local Offer1 = TradeContainer and GetPath(TradeContainer, {"Offer1"})
+local Offer2 = TradeContainer and GetPath(TradeContainer, {"Offer2"})
+local Offer1Container = Offer1 and GetPath(Offer1, {"Container"})
+local Offer2Container = Offer2 and GetPath(Offer2, {"Container"})
+local Actions = TradeContainer and GetPath(TradeContainer, {"Actions"})
+
+local InventoryFrame = GetPath(TradeGUI, {"Container", "Items", "Main", "Weapons", "Items", "Container", "Current", "Container"})
+local PetsFrame = GetPath(TradeGUI, {"Container", "Items", "Main", "Pets", "Items", "Container", "Current", "Container"})
+
+--============================================================
+-- 4. ДИНАМИЧЕСКИЙ ШАБЛОН СЛОТА (вместо script.Item)
+--============================================================
+
+-- Ищем уже существующий во интерфейсе Frame-слот и используем его как шаблон,
+-- ДО того как контейнеры будут очищены.
+local TemplateItem
+do
+	local sourceFrame = (InventoryFrame and InventoryFrame:FindFirstChildWhichIsA("Frame"))
+		or (PetsFrame and PetsFrame:FindFirstChildWhichIsA("Frame"))
+	if sourceFrame then
+		TemplateItem = sourceFrame:Clone()
+	else
+		warn("[TradeDebugSandbox] Не найден исходный Frame-шаблон слота. Генерация инвентаря будет пропущена.")
+	end
+end
+
+--============================================================
+-- 5. ЛОГИКА ОБМЕНА (та же, но со всеми проверками на nil)
+--============================================================
+
+local function GetTradePlayers(_) return "Player1", "Player2" end
+
+local function ShowRequest(Player2Name, IsSending)
+	if not RequestFrame then return end
+	local Accepting = RequestFrame:FindFirstChild("Accepting")
+	local Sending = RequestFrame:FindFirstChild("Sending")
+	if IsSending then
+		if Accepting then Accepting.Visible = true; Accepting.Username.Text = Player2Name end
+		if Sending then Sending.Visible = false end
+	else
+		if Sending then Sending.Visible = true; Sending.Username.Text = Player2Name end
+		if Accepting then Accepting.Visible = false end
+	end
+	RequestFrame.Visible = true
+	if Offer2 and Offer2:FindFirstChild("Username") then
+		Offer2.Username.Text = "(" .. Player2Name .. ")"
+	end
+end
+
+local Connections = {}
+local CooldownRunning = false
+local Cooldown = 6
+local function ResetCooldown()
+	if not Offer2 or not Actions then return end
+	if Offer2:FindFirstChild("Accepted") then Offer2.Accepted.Visible = false end
+	local CooldownFrame = GetPath(Actions, {"Accept", "Cooldown"})
+	if not CooldownFrame then return end
+	Cooldown = 6
+	CooldownFrame.Title.Text = " Please wait (" .. Cooldown .. ") before accepting."
+	if not CooldownRunning then
+		CooldownFrame.Visible = true
+		CooldownRunning = true
+		repeat
+			task.wait(1)
+			Cooldown = Cooldown - 1
+			CooldownFrame.Title.Text = " Please wait (" .. Cooldown .. ") before accepting."
+		until Cooldown <= 0
+		CooldownRunning = false
+		CooldownFrame.Visible = false
+	else
+		Cooldown = 6
+	end
+end
+
+local UpdateTrade, UpdateInventory
+
+local function RemoveOfferLocal(OwnerKey, ItemID, Category)
+	local Offer = DebugTradeTable[OwnerKey].Offer
+	for i = #Offer, 1, -1 do
+		if Offer[i][1] == ItemID and Offer[i][3] == Category then
+			table.remove(Offer, i)
+			break
+		end
+	end
+end
+
+local function AddToOfferLocal(ItemID, Category)
+	local Offer = DebugTradeTable[DebugMode].Offer
+	for _, entry in pairs(Offer) do
+		if entry[1] == ItemID and entry[3] == Category then
+			entry[2] = entry[2] + 1
+			UpdateTrade(DebugTradeTable)
+			return
+		end
+	end
+	table.insert(Offer, { ItemID, 1, Category })
+	UpdateTrade(DebugTradeTable)
+end
+
+UpdateTrade = function(Trade)
+	if RequestFrame then RequestFrame.Visible = false end
+	local CancelBtn = Actions and GetPath(Actions, {"Accept", "Cancel"})
+	if CancelBtn then CancelBtn.Visible = false end
+	if Offer2 and Offer2:FindFirstChild("Accepted") then Offer2.Accepted.Visible = false end
+	if Offer1 and Offer1:FindFirstChild("Accepted") then Offer1.Accepted.Visible = false end
+
+	for _, Con in pairs(Connections) do Con:Disconnect() end
+	Connections = {}
+
+	local function ClearSlots(container)
+		if not container then return end
+		for _, Frame in pairs(container:GetChildren()) do
+			if Frame:IsA("Frame") then
+				pcall(function()
+					Frame.Container.Icon.Image = ""
+					Frame.ItemName.Label.Text = ""
+					Frame.Container.Amount.Text = ""
+					Frame.ItemName.Visible = false
+				end)
+				Frame.Visible = false
+			end
+		end
+	end
+	ClearSlots(Offer1Container)
+	ClearSlots(Offer2Container)
+
+	if Trade and Offer1Container and Offer2Container then
+		TradeGUI.Enabled = true
+		local MyPlayer, TheirPlayer = GetTradePlayers(Trade)
+		local MyOffers = Trade[MyPlayer]["Offer"]
+		local TheirOffers = Trade[TheirPlayer]["Offer"]
+
+		for i, OfferTable in pairs(MyOffers) do
+			local DB = Database[OfferTable[3]]
+			local Slot = Offer1Container:FindFirstChild("NewItem" .. i)
+			if Slot then
+				Slot.Visible = true
+				Slot.Container.Icon.Image = GetImage(DB[OfferTable[1]]["Image"])
+				Slot.ItemName.Label.Text = DB[OfferTable[1]]["ItemName"] or DB[OfferTable[1]]["Name"]
+				Slot.ItemName.BackgroundColor3 = Rarity[DB[OfferTable[1]]["Rarity"]]
+				Slot.Container.Amount.Text = "x" .. OfferTable[2]
+				Slot.ItemName.Visible = true
+				if Slot:FindFirstChild("Tags") and Slot.Tags:FindFirstChild("Chroma") then
+					Slot.Tags.Chroma.Visible = (DB[OfferTable[1]]["Chroma"] ~= nil)
+				end
+				if DB[OfferTable[1]]["Common"] ~= nil then
+					Slot.ItemName.BackgroundColor3 = Color3.new(0.415686, 0.415686, 0.415686)
+				end
+				if OfferTable[2] == 1 or OfferTable[2] == "1" then
+					Slot.Container.Amount.Text = ""
+				end
+				table.insert(Connections, Slot.Container.ActionButton.MouseButton1Click:Connect(function()
+					RemoveOfferLocal(MyPlayer, OfferTable[1], OfferTable[3])
+					UpdateTrade(DebugTradeTable)
+				end))
+			end
+		end
+
+		for i, OfferTable in pairs(TheirOffers) do
+			local DB = Database[OfferTable[3]]
+			local Slot = Offer2Container:FindFirstChild("NewItem" .. i)
+			if Slot then
+				Slot.Container.Icon.Image = GetImage(DB[OfferTable[1]]["Image"])
+				Slot.ItemName.Label.Text = DB[OfferTable[1]]["ItemName"] or DB[OfferTable[1]]["Name"]
+				Slot.ItemName.BackgroundColor3 = Rarity[DB[OfferTable[1]]["Rarity"]]
+				Slot.Container.Amount.Text = "x" .. OfferTable[2]
+				Slot.Visible = true
+				Slot.ItemName.Visible = true
+				if Slot:FindFirstChild("Tags") and Slot.Tags:FindFirstChild("Chroma") then
+					Slot.Tags.Chroma.Visible = (DB[OfferTable[1]]["Chroma"] ~= nil)
+				end
+				if DB[OfferTable[1]]["Common"] ~= nil then
+					Slot.ItemName.BackgroundColor3 = Color3.new(0.415686, 0.415686, 0.415686)
+				end
+			end
+		end
+
+		task.spawn(ResetCooldown)
+	else
+		TradeGUI.Enabled = true
+		UpdateInventory()
+	end
+end
+
+--============================================================
+-- 6. ГЕНЕРАЦИЯ ИНВЕНТАРЯ (клонирует TemplateItem, не script.Item)
+--============================================================
+
+UpdateInventory = function()
+	if not TemplateItem then
+		warn("[TradeDebugSandbox] Пропуск генерации инвентаря — нет шаблона слота.")
+		return
+	end
+	if InventoryFrame then InventoryFrame:ClearAllChildren() end
+	if PetsFrame then PetsFrame:ClearAllChildren() end
+
+	local Inventory, PetInventory = {}, {}
+	for ItemName, Amount in pairs(_G.PlayerData.Weapons.Owned) do
+		table.insert(Inventory, { ItemName = ItemName, Amount = Amount })
+	end
+	for ItemName, Amount in pairs(_G.PlayerData.Pets.Owned) do
+		table.insert(PetInventory, { ItemName = ItemName, Amount = Amount })
+	end
+
+	table.sort(PetInventory, function(a, b)
+		if RarityValue[PetData[a.ItemName].Rarity] ~= RarityValue[PetData[b.ItemName].Rarity] then
+			return RarityValue[PetData[a.ItemName].Rarity] > RarityValue[PetData[b.ItemName].Rarity]
+		end
+		return a.Amount > b.Amount
+	end)
+
+	table.sort(Inventory, function(a, b)
+		if a.ItemName == "DefaultKnife" then return true
+		elseif b.ItemName == "DefaultKnife" then return false
+		elseif a.ItemName == "DefaultGun" then return true
+		elseif b.ItemName == "DefaultGun" then return false end
+		if RarityValue[ItemData[a.ItemName].Rarity] ~= RarityValue[ItemData[b.ItemName].Rarity] then
+			return RarityValue[ItemData[a.ItemName].Rarity] > RarityValue[ItemData[b.ItemName].Rarity]
+		end
+		return a.Amount > b.Amount
+	end)
+
+	if InventoryFrame then
+		for _, iData in pairs(Inventory) do
+			local CurrentItemData = ItemData[iData.ItemName]
+			local NewSlot = TemplateItem:Clone()
+			NewSlot.Parent = InventoryFrame
+			pcall(function()
+				NewSlot.Container.Icon.Image = GetImage(CurrentItemData.Image)
+				NewSlot.ItemName.Label.Text = CurrentItemData.ItemName
+				NewSlot.ItemName.BackgroundColor3 = Rarity[CurrentItemData.Rarity]
+			end)
+			NewSlot.Name = CurrentItemData.ItemName
+			if CurrentItemData.Rarity == "Common" then
+				pcall(function() NewSlot.ItemName.BackgroundColor3 = Color3.new(0.415686, 0.415686, 0.415686) end)
+			end
+			if CurrentItemData.Chroma ~= nil and NewSlot:FindFirstChild("Tags") then
+				NewSlot.Tags.Chroma.Visible = true
+			end
+			pcall(function()
+				NewSlot.Container.Amount.Text = (iData.Amount > 1) and ("x" .. iData.Amount) or ""
+			end)
+			NewSlot.Visible = true
+			local Btn = GetPath(NewSlot, {"Container", "Button"}, 2)
+			if Btn then
+				Btn.MouseButton1Click:Connect(function()
+					AddToOfferLocal(iData.ItemName, "Weapons")
+					local Confirm = Actions and GetPath(Actions, {"Accept", "Confirm"})
+					if Confirm then Confirm.Visible = false; Confirm.Active = false end
+				end)
+			end
+		end
+	end
+
+	if PetsFrame then
+		for _, iData in pairs(PetInventory) do
+			local CurrentItemData = PetData[iData.ItemName]
+			local NewSlot = TemplateItem:Clone()
+			NewSlot.Parent = PetsFrame
+			pcall(function()
+				NewSlot.Container.Icon.Image = GetImage(CurrentItemData.Image)
+				NewSlot.ItemName.Label.Text = CurrentItemData.Name
+				NewSlot.ItemName.BackgroundColor3 = Rarity[CurrentItemData.Rarity]
+			end)
+			NewSlot.Name = CurrentItemData.Name
+			if CurrentItemData.Rarity == "Common" then
+				pcall(function() NewSlot.ItemName.BackgroundColor3 = Color3.new(0.415686, 0.415686, 0.415686) end)
+			end
+			if CurrentItemData.Chroma ~= nil and NewSlot:FindFirstChild("Tags") then
+				NewSlot.Tags.Chroma.Visible = true
+			end
+			pcall(function()
+				NewSlot.Container.Amount.Text = (iData.Amount > 1) and ("x" .. iData.Amount) or ""
+			end)
+			NewSlot.Visible = true
+			local Btn = GetPath(NewSlot, {"Container", "Button"}, 2)
+			if Btn then
+				Btn.MouseButton1Click:Connect(function()
+					AddToOfferLocal(iData.ItemName, "Pets")
+					local Confirm = Actions and GetPath(Actions, {"Accept", "Confirm"})
+					if Confirm then Confirm.Visible = false; Confirm.Active = false end
+				end)
+			end
+		end
+	end
+end
+
+--============================================================
+-- 7. ПРИВЯЗКА ОРИГИНАЛЬНЫХ КНОПОК (с проверками на существование)
+--============================================================
+
+if RequestFrame then
+	local Accepting = RequestFrame:FindFirstChild("Accepting")
+	local Sending = RequestFrame:FindFirstChild("Sending")
+	if Accepting then
+		if Accepting:FindFirstChild("Accept") then
+			Accepting.Accept.MouseButton1Click:Connect(function() UpdateTrade(DebugTradeTable) end)
+		end
+		if Accepting:FindFirstChild("Decline") then
+			Accepting.Decline.MouseButton1Click:Connect(function() RequestFrame.Visible = false end)
+		end
+	end
+	if Sending and Sending:FindFirstChild("Cancel") then
+		Sending.Cancel.MouseButton1Click:Connect(function() RequestFrame.Visible = false end)
+	end
+end
+
+if Actions then
+	local CancelBtn = GetPath(Actions, {"Accept", "Cancel", "ActionButton"})
+	if CancelBtn then
+		CancelBtn.MouseButton1Click:Connect(function()
+			if Offer1 and Offer1:FindFirstChild("Accepted") then Offer1.Accepted.Visible = false end
+			local Confirm = GetPath(Actions, {"Accept", "Confirm"})
+			if Confirm then Confirm.Visible = false; Confirm.Active = false end
+			local Cancel = GetPath(Actions, {"Accept", "Cancel"})
+			if Cancel then Cancel.Visible = false end
+			DebugTradeTable.Player1.Accepted = false
+		end)
+	end
+
+	local DeclineBtn = GetPath(Actions, {"Decline", "ActionButton"})
+	if DeclineBtn then
+		DeclineBtn.MouseButton1Click:Connect(function() TradeGUI.Enabled = false end)
+	end
+
+	local AcceptBtn = GetPath(Actions, {"Accept", "ActionButton"})
+	local CooldownFrame = GetPath(Actions, {"Accept", "Cooldown"})
+	local ConfirmFrame = GetPath(Actions, {"Accept", "Confirm"})
+	local LastAccept = os.clock()
+
+	if AcceptBtn then
+		AcceptBtn.MouseButton1Click:Connect(function()
+			if not CooldownRunning and os.clock() - LastAccept >= 1 and (not CooldownFrame or not CooldownFrame.Visible) then
+				LastAccept = os.clock()
+				if ConfirmFrame then ConfirmFrame.Visible = true; ConfirmFrame.Active = true end
+			end
+		end)
+	end
+
+	local ConfirmBtn = GetPath(Actions, {"Accept", "Confirm", "ActionButton"})
+	if ConfirmBtn then
+		ConfirmBtn.MouseButton1Click:Connect(function()
+			if not CooldownRunning and os.clock() - LastAccept >= 1 and (not CooldownFrame or not CooldownFrame.Visible) and ConfirmFrame and ConfirmFrame.Visible then
+				LastAccept = os.clock()
+				if Offer1 and Offer1:FindFirstChild("Accepted") then Offer1.Accepted.Visible = true end
+				ConfirmFrame.Visible = false
+				ConfirmFrame.Active = false
+				local Cancel = GetPath(Actions, {"Accept", "Cancel"})
+				if Cancel then Cancel.Active = true; Cancel.Visible = true end
+				DebugTradeTable.Player1.Accepted = true
+				if DebugTradeTable.Player2.Accepted then
+					task.wait(0.5)
+					TradeGUI.Enabled = false
+				end
+			end
+		end)
+	end
+end
+
+local SearchBar = GetPath(TradeGUI, {"Container", "Items", "Tabs", "Search", "Container", "SearchText"})
+if SearchBar then
+	local function UpdateSearch(scrollFrame)
+		if not scrollFrame or not scrollFrame.Parent then return end
+		local InputText = string.upper(SearchBar.Text)
+		for _, button in pairs(scrollFrame:GetChildren()) do
+			if button:IsA("Frame") then
+				button.Visible = (InputText == "" or string.find(string.upper(button.Name), InputText) ~= nil)
+			end
+		end
+		if scrollFrame.Parent:IsA("ScrollingFrame") then
+			scrollFrame.Parent.CanvasPosition = Vector2.new(0, 0)
+		end
+	end
+	SearchBar:GetPropertyChangedSignal("Text"):Connect(function()
+		UpdateSearch(InventoryFrame)
+		UpdateSearch(PetsFrame)
+	end)
+end
+
+local PetsButton = GetPath(TradeGUI, {"Container", "Items", "Tabs", "Pets", "View"})
+local WeaponsButton = GetPath(TradeGUI, {"Container", "Items", "Tabs", "Weapons", "View"})
+if PetsButton and WeaponsButton and InventoryFrame and PetsFrame then
+	PetsButton.MouseButton1Click:Connect(function()
+		PetsFrame.Parent.Visible = true
+		InventoryFrame.Parent.Visible = false
+	end)
+	WeaponsButton.MouseButton1Click:Connect(function()
+		PetsFrame.Parent.Visible = false
+		InventoryFrame.Parent.Visible = true
+	end)
+end
+
+--============================================================
+-- 8. ПАНЕЛЬ ОТЛАДКИ (идемпотентная — старая версия удаляется)
+--============================================================
+
+local existingPanel = PlayerGui:FindFirstChild("TradeDebugPanel")
+if existingPanel then
+	existingPanel:Destroy()
+end
+
+local function CreateDebugPanel()
+	local ScreenGui = Instance.new("ScreenGui")
+	ScreenGui.Name = "TradeDebugPanel"
+	ScreenGui.ResetOnSpawn = false
+	ScreenGui.Parent = PlayerGui
+
+	local Panel = Instance.new("Frame")
+	Panel.Size = UDim2.new(0, 230, 0, 250)
+	Panel.Position = UDim2.new(0, 20, 0, 20)
+	Panel.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+	Panel.BorderSizePixel = 0
+	Panel.Active = true
+	Panel.Draggable = true
+	Panel.Parent = ScreenGui
+
+	Instance.new("UICorner", Panel).CornerRadius = UDim.new(0, 10)
+
+	local Layout = Instance.new("UIListLayout", Panel)
+	Layout.Padding = UDim.new(0, 6)
+	Layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+	local Padding = Instance.new("UIPadding", Panel)
+	Padding.PaddingTop = UDim.new(0, 8)
+	Padding.PaddingLeft = UDim.new(0, 8)
+	Padding.PaddingRight = UDim.new(0, 8)
+	Padding.PaddingBottom = UDim.new(0, 8)
+
+	local Title = Instance.new("TextLabel", Panel)
+	Title.Size = UDim2.new(1, 0, 0, 20)
+	Title.BackgroundTransparency = 1
+	Title.Text = "TRADE DEBUG SANDBOX"
+	Title.TextColor3 = Color3.new(1, 1, 1)
+	Title.Font = Enum.Font.GothamBold
+	Title.TextSize = 13
+	Title.LayoutOrder = 1
+
+	local function StyledButton(text, order)
+		local Btn = Instance.new("TextButton", Panel)
+		Btn.Size = UDim2.new(1, 0, 0, 28)
+		Btn.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
+		Btn.Text = text
+		Btn.TextColor3 = Color3.fromRGB(230, 230, 230)
+		Btn.Font = Enum.Font.Gotham
+		Btn.TextSize = 12
+		Btn.LayoutOrder = order
+		Instance.new("UICorner", Btn).CornerRadius = UDim.new(0, 6)
+		return Btn
+	end
+
+	local NameBox = Instance.new("TextBox", Panel)
+	NameBox.Size = UDim2.new(1, 0, 0, 28)
+	NameBox.BackgroundColor3 = Color3.fromRGB(40, 40, 46)
+	NameBox.Text = DebugTradeTable.Player2.Name
+	NameBox.PlaceholderText = "Имя второго участника"
+	NameBox.TextColor3 = Color3.fromRGB(230, 230, 230)
+	NameBox.Font = Enum.Font.Gotham
+	NameBox.TextSize = 12
+	NameBox.LayoutOrder = 2
+	Instance.new("UICorner", NameBox).CornerRadius = UDim.new(0, 6)
+	NameBox:GetPropertyChangedSignal("Text"):Connect(function()
+		DebugTradeTable.Player2.Name = (NameBox.Text ~= "" and NameBox.Text) or "TestPlayer"
+	end)
+
+	local InitButton = StyledButton("Инициализировать сессию", 3)
+	InitButton.MouseButton1Click:Connect(function()
+		ShowRequest(DebugTradeTable.Player2.Name, false)
+	end)
+
+	local ModeRow = Instance.new("Frame", Panel)
+	ModeRow.Size = UDim2.new(1, 0, 0, 28)
+	ModeRow.BackgroundTransparency = 1
+	ModeRow.LayoutOrder = 4
+	local RowLayout = Instance.new("UIListLayout", ModeRow)
+	RowLayout.FillDirection = Enum.FillDirection.Horizontal
+	RowLayout.Padding = UDim.new(0, 6)
+
+	local Mode1Btn = Instance.new("TextButton", ModeRow)
+	Mode1Btn.Size = UDim2.new(0.5, -3, 1, 0)
+	Mode1Btn.Text = "Игрок 1"
+	Mode1Btn.Font = Enum.Font.Gotham
+	Mode1Btn.TextSize = 12
+	Mode1Btn.TextColor3 = Color3.new(1, 1, 1)
+	Instance.new("UICorner", Mode1Btn).CornerRadius = UDim.new(0, 6)
+
+	local Mode2Btn = Instance.new("TextButton", ModeRow)
+	Mode2Btn.Size = UDim2.new(0.5, -3, 1, 0)
+	Mode2Btn.Text = "Игрок 2"
+	Mode2Btn.Font = Enum.Font.Gotham
+	Mode2Btn.TextSize = 12
+	Mode2Btn.TextColor3 = Color3.new(1, 1, 1)
+	Instance.new("UICorner", Mode2Btn).CornerRadius = UDim.new(0, 6)
+
+	local function RefreshModeButtons()
+		Mode1Btn.BackgroundColor3 = (DebugMode == "Player1") and Color3.fromRGB(70, 130, 220) or Color3.fromRGB(45, 45, 52)
+		Mode2Btn.BackgroundColor3 = (DebugMode == "Player2") and Color3.fromRGB(70, 130, 220) or Color3.fromRGB(45, 45, 52)
+	end
+	RefreshModeButtons()
+	Mode1Btn.MouseButton1Click:Connect(function() DebugMode = "Player1"; RefreshModeButtons() end)
+	Mode2Btn.MouseButton1Click:Connect(function() DebugMode = "Player2"; RefreshModeButtons() end)
+
+	local SimulateButton = StyledButton("Симулировать ответ", 5)
+	SimulateButton.MouseButton1Click:Connect(function()
+		DebugTradeTable.Player2.Accepted = true
+		if Offer2 and Offer2:FindFirstChild("Accepted") then Offer2.Accepted.Visible = true end
+	end)
+
+	local EndButton = StyledButton("Завершить сессию", 6)
+	EndButton.MouseButton1Click:Connect(function()
+		TradeGUI.Enabled = false
+		if RequestFrame then RequestFrame.Visible = false end
+		DebugTradeTable.Player1.Offer = {}
+		DebugTradeTable.Player2.Offer = {}
+		DebugTradeTable.Player1.Accepted = false
+		DebugTradeTable.Player2.Accepted = false
+		UpdateTrade(nil)
+	end)
+end
+
+CreateDebugPanel()
+
+--============================================================
+-- 9. СТАРТ
+--============================================================
+
+UpdateInventory()
